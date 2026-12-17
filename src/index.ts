@@ -34,6 +34,31 @@ function labelValue(value: unknown): string {
   return value == null ? '' : String(value);
 }
 
+/**
+ * prom-client always exposes an unlabeled Gauge, starting at 0 and returning to
+ * 0 after reset(). A meter reading must not look like a real 0 before it is read
+ * or after it is cleared, so this Gauge exposes no sample until set() is called
+ * through setPresent(), and again after clear().
+ */
+class OptionalGauge extends prom.Gauge {
+  private present = false;
+
+  public setPresent(value: number): void {
+    this.set(value);
+    this.present = true;
+  }
+
+  public clear(): void {
+    this.present = false;
+    this.reset();
+  }
+
+  public override async get(): Promise<prom.MetricObjectWithValues<prom.MetricValue<string>>> {
+    const metric = await super.get();
+    return this.present ? metric : { ...metric, values: [] };
+  }
+}
+
 type ExporterConfig = {
   path: string;
   id: string;
@@ -169,7 +194,7 @@ class WisunrbExporter {
         registers: [this.registry],
       }),
 
-      instantaneousPowerWatts: new prom.Gauge({
+      instantaneousPowerWatts: new OptionalGauge({
         name: 'wisunrb_instantaneous_power_watts',
         help: 'Instantaneous electric power in watts',
         registers: [this.registry],
@@ -189,7 +214,7 @@ class WisunrbExporter {
         registers: [this.registry],
       }),
 
-      effectiveDigits: new prom.Gauge({
+      effectiveDigits: new OptionalGauge({
         name: 'wisunrb_cumulative_energy_effective_digits',
         help: 'Effective digits of cumulative electric energy',
         registers: [this.registry],
@@ -236,6 +261,9 @@ class WisunrbExporter {
     this.wisunrb.on('serial-state', ({ state }: { state: SerialState }) => {
       this.connected = state === 'connected';
       this.metrics.meterConnected.set(this.connected ? 1 : 0);
+      if (!this.connected) {
+        this.clearInstantaneousReadings();
+      }
 
       for (const knownState of [
         'connecting',
@@ -314,6 +342,7 @@ class WisunrbExporter {
     this.metrics.reconnectsTotal.inc();
     this.metrics.meterConnected.set(0);
     this.connected = false;
+    this.clearInstantaneousReadings();
 
     console.error(`[wisunrb] ${stage} failed, reconnecting:`, error);
 
@@ -349,6 +378,17 @@ class WisunrbExporter {
 
     const reverse30 = await this.wisunrb.getReverseDirectionCumulativeElectricEnergyAtEvery30Min();
     this.apply30MinSnapshot('reverse', reverse30);
+  }
+
+  /**
+   * Instantaneous power and current describe the present moment, so their last
+   * reading must not outlive the connection. Cumulative energy and the 30-minute
+   * snapshots stay: they remain true after a disconnect and carry their own
+   * timestamps.
+   */
+  private clearInstantaneousReadings(): void {
+    this.metrics.instantaneousPowerWatts.clear();
+    this.metrics.instantaneousCurrentAmperes.reset();
   }
 
   private async pollSlowMetrics(): Promise<void> {
@@ -446,12 +486,12 @@ class WisunrbExporter {
     return current + rollover - previous;
   }
 
-  private setOptionalGauge(metric: prom.Gauge<string>, value: number | null | undefined): void {
+  private setOptionalGauge(metric: OptionalGauge, value: number | null | undefined): void {
     if (value == null || Number.isNaN(value)) {
-      metric.reset();
+      metric.clear();
       return;
     }
-    metric.set(value);
+    metric.setPresent(value);
   }
 
   private setLabeledOptionalGauge(
