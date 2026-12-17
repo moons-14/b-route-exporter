@@ -190,6 +190,7 @@ curl http://localhost:9467/healthz
 
 * The exporter connects to the smart meter at startup.
 * If value retrieval fails, it disconnects and retries automatically.
+* Meter readings have no sample until the meter has actually been read, so a `0` is always a real reading. When the meter is disconnected, `wisunrb_instantaneous_power_watts` and `wisunrb_instantaneous_current_amperes` are removed until the next reading; cumulative energy and the 30-minute snapshots keep their last values.
 * `wisunrb_last_30min_energy_kwh` is only available after the exporter has observed at least two different 30-minute fixed snapshots.
 * The 30-minute energy metric cannot be made shorter than 30 minutes, because it is derived from the meter’s fixed 30-minute snapshot values.
 * Instantaneous power can be polled more frequently, but very aggressive polling may reduce stability depending on radio conditions.
