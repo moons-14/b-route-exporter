@@ -126,6 +126,7 @@ services:
       WISUNRB_PASSWORD: "YOUR_B_ROUTE_PASSWORD"
       PORT: "9467"
       POLL_INTERVAL_MS: "15000"
+      ENERGY_POLL_INTERVAL_MS: "60000"
       SLOW_POLL_INTERVAL_MS: "1800000"
       RECONNECT_DELAY_MS: "5000"
 ```
@@ -178,10 +179,14 @@ curl http://localhost:9467/healthz
   HTTP listen port. Default: `9467`.
 
 * `POLL_INTERVAL_MS`
-  Poll interval for frequently changing values such as instantaneous power. Default: `15000`.
+  Interval between the starts of two readings of the instantaneous power and current. Default: `15000`.
+  Both come from one request, which takes about 3 seconds, so `5000` is a practical lower limit. A reading that takes longer than the interval is followed by the next one at once.
+
+* `ENERGY_POLL_INTERVAL_MS`
+  Poll interval for cumulative energy and the 30-minute snapshots. They are added to the request for the instantaneous values when due. Default: `60000`.
 
 * `SLOW_POLL_INTERVAL_MS`
-  Poll interval for rarely changing values such as device information. Default: `1800000`.
+  Poll interval for device information, also read after every connection. It takes several requests, which delay the next reading by 10 to 20 seconds. Default: `1800000`.
 
 * `RECONNECT_DELAY_MS`
   Delay before reconnecting after a failure. Default: `5000`.
@@ -191,6 +196,7 @@ curl http://localhost:9467/healthz
 * The exporter connects to the smart meter at startup.
 * If value retrieval fails, it disconnects and retries automatically.
 * Meter readings have no sample until the meter has actually been read, so a `0` is always a real reading. When the meter is disconnected, `wisunrb_instantaneous_power_watts` and `wisunrb_instantaneous_current_amperes` are removed until the next reading; cumulative energy and the 30-minute snapshots keep their last values.
+* If the meter leaves values out of a combined response, they are requested again one by one, which makes the cycle longer. `wisunrb_poll_duration_seconds` shows it.
 * `wisunrb_last_30min_energy_kwh` is only available after the exporter has observed at least two different 30-minute fixed snapshots.
 * The 30-minute energy metric cannot be made shorter than 30 minutes, because it is derived from the meter’s fixed 30-minute snapshot values.
 * Instantaneous power can be polled more frequently, but very aggressive polling may reduce stability depending on radio conditions.

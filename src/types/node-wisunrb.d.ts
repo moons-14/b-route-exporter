@@ -63,6 +63,7 @@ declare module 'node-wisunrb' {
   export interface EchonetPacket {
     seoj?: string;
     esv?: string;
+    props?: Array<{ epc: string; edt: string }>;
     [key: string]: unknown;
   }
 
@@ -78,6 +79,7 @@ declare module 'node-wisunrb' {
     destroy(): Promise<void>;
     wait(ms: number): Promise<void>;
 
+    sendEchonetLitePacket(packet: { props: Array<{ epc: string }> }): Promise<EchonetPacket>;
     getDeviceInfo(): Promise<DeviceInfo>;
     getInstantaneousElectricPower(): Promise<number | null>;
     getInstantaneousCurrent(): Promise<InstantaneousCurrent>;
