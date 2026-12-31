@@ -3,6 +3,20 @@ import process from 'node:process';
 import { performance } from 'node:perf_hooks';
 import Wisunrb from 'node-wisunrb';
 import * as prom from 'prom-client';
+import {
+  ENERGY_EPCS,
+  EPC,
+  INSTANTANEOUS_EPCS,
+  getProperties,
+  parseCurrent,
+  parseEffectiveDigits,
+  parseEnergy,
+  parseEnergyScale,
+  parsePower,
+  parseSnapshot30Min,
+  type EnergyScale,
+  type Snapshot30Min,
+} from './meter.js';
 
 type SerialState = 'connecting' | 'connected' | 'disconnecting' | 'disconnected';
 type ErrorStage = 'connect' | 'poll' | 'disconnect';
@@ -64,13 +78,9 @@ type ExporterConfig = {
   id: string;
   password: string;
   pollIntervalMs: number;
+  energyPollIntervalMs: number;
   slowPollIntervalMs: number;
   reconnectDelayMs: number;
-};
-
-type Snapshot30Min = {
-  dateAndTime?: string;
-  electricEnergy?: number | null;
 };
 
 class WisunrbExporter {
@@ -79,7 +89,9 @@ class WisunrbExporter {
   private readonly wisunrb: Wisunrb;
   private connected = false;
   private running = false;
-  private lastSlowPollAt = 0;
+  private lastEnergyPollAt = -Infinity;
+  private lastSlowPollAt = -Infinity;
+  private energyScale: EnergyScale | null = null;
   private latestEffectiveDigits: number | null = null;
 
   private readonly lastFixedSnapshot: {
@@ -129,7 +141,7 @@ class WisunrbExporter {
       pollDurationSeconds: new prom.Histogram({
         name: 'wisunrb_poll_duration_seconds',
         help: 'Duration of one polling cycle',
-        buckets: [0.1, 0.3, 0.5, 1, 2, 5, 10, 30, 60],
+        buckets: [0.1, 0.3, 0.5, 1, 2, 3, 4, 5, 7.5, 10, 15, 30, 60],
         registers: [this.registry],
       }),
 
@@ -308,22 +320,21 @@ class WisunrbExporter {
       }
 
       try {
-        await this.pollFastMetrics();
-
-        const now = Date.now();
-        if (now - this.lastSlowPollAt >= this.config.slowPollIntervalMs) {
-          await this.pollSlowMetrics();
-          this.lastSlowPollAt = now;
-        }
-
+        await this.pollReadings(startedAt);
         this.metrics.lastSuccessfulPollTimestamp.set(Date.now() / 1000);
+
+        if (startedAt - this.lastSlowPollAt >= this.config.slowPollIntervalMs) {
+          await this.pollSlowMetrics();
+          this.lastSlowPollAt = startedAt;
+        }
       } catch (error) {
         await this.handleFailure('poll', error);
       } finally {
         this.metrics.pollDurationSeconds.observe((performance.now() - startedAt) / 1000);
       }
 
-      await sleep(this.config.pollIntervalMs);
+      // Measured from the start of the cycle. A cycle that overran starts the next one at once.
+      await sleep(Math.max(0, startedAt + this.config.pollIntervalMs - performance.now()));
     }
   }
 
@@ -334,6 +345,7 @@ class WisunrbExporter {
 
     await this.wisunrb.connect();
     this.connected = true;
+    this.lastSlowPollAt = -Infinity; // The channel and PAN may have changed.
     this.metrics.meterConnected.set(1);
   }
 
@@ -356,28 +368,46 @@ class WisunrbExporter {
     await sleep(this.config.reconnectDelayMs);
   }
 
-  private async pollFastMetrics(): Promise<void> {
-    const power = await this.wisunrb.getInstantaneousElectricPower();
+  /**
+   * Each request takes a few seconds over Wi-SUN, so one cycle sends only one:
+   * power and current every time, with the energy readings added when they are due.
+   */
+  private async pollReadings(startedAt: number): Promise<void> {
+    const scale = this.energyScale ?? (await this.readEnergyScale());
+    const energyDue = startedAt - this.lastEnergyPollAt >= this.config.energyPollIntervalMs;
+
+    const properties = await getProperties(
+      this.wisunrb,
+      energyDue ? [...INSTANTANEOUS_EPCS, ...ENERGY_EPCS] : INSTANTANEOUS_EPCS,
+    );
+
+    const power = parsePower(properties);
+    const currents = parseCurrent(properties);
     this.setOptionalGauge(this.metrics.instantaneousPowerWatts, power);
+    this.setLabeledOptionalGauge(this.metrics.instantaneousCurrentAmperes, ['r'], currents.r);
+    this.setLabeledOptionalGauge(this.metrics.instantaneousCurrentAmperes, ['t'], currents.t);
 
-    const currents = await this.wisunrb.getInstantaneousCurrent();
-    this.setLabeledOptionalGauge(this.metrics.instantaneousCurrentAmperes, ['r'], currents?.rPhase);
-    this.setLabeledOptionalGauge(this.metrics.instantaneousCurrentAmperes, ['t'], currents?.tPhase);
+    if (!energyDue) return;
 
-    const normal = await this.wisunrb.getNormalDirectionCumulativeElectricEnergy();
-    const reverse = await this.wisunrb.getReverseDirectionCumulativeElectricEnergy();
-    this.setLabeledOptionalGauge(this.metrics.cumulativeEnergyKwh, ['normal'], normal);
-    this.setLabeledOptionalGauge(this.metrics.cumulativeEnergyKwh, ['reverse'], reverse);
+    const energy = this.metrics.cumulativeEnergyKwh;
+    this.setLabeledOptionalGauge(energy, ['normal'], parseEnergy(properties, EPC.energyNormal, scale));
+    this.setLabeledOptionalGauge(energy, ['reverse'], parseEnergy(properties, EPC.energyReverse, scale));
+    this.apply30MinSnapshot('normal', parseSnapshot30Min(properties, EPC.energy30MinNormal, scale));
+    this.apply30MinSnapshot('reverse', parseSnapshot30Min(properties, EPC.energy30MinReverse, scale));
+    this.lastEnergyPollAt = startedAt;
+  }
 
-    const digits = await this.wisunrb.getNumberOfEffectiveDigitsCumulativeElectricEnergy();
-    this.latestEffectiveDigits = digits ?? null;
-    this.setOptionalGauge(this.metrics.effectiveDigits, digits);
-
-    const normal30 = await this.wisunrb.getNormalDirectionCumulativeElectricEnergyAtEvery30Min();
-    this.apply30MinSnapshot('normal', normal30);
-
-    const reverse30 = await this.wisunrb.getReverseDirectionCumulativeElectricEnergyAtEvery30Min();
-    this.apply30MinSnapshot('reverse', reverse30);
+  /** Fixed properties of the meter, read once per process. */
+  private async readEnergyScale(): Promise<EnergyScale> {
+    const properties = await getProperties(this.wisunrb, [
+      EPC.coefficient,
+      EPC.effectiveDigits,
+      EPC.energyUnit,
+    ]);
+    this.latestEffectiveDigits = parseEffectiveDigits(properties);
+    this.setOptionalGauge(this.metrics.effectiveDigits, this.latestEffectiveDigits);
+    this.energyScale = parseEnergyScale(properties);
+    return this.energyScale;
   }
 
   /**
@@ -420,7 +450,7 @@ class WisunrbExporter {
 
   private apply30MinSnapshot(
     direction: 'normal' | 'reverse',
-    snapshot: Snapshot30Min | null | undefined,
+    snapshot: Snapshot30Min | null,
   ): void {
     this.setLabeledOptionalGauge(
       this.metrics.cumulativeEnergy30MinKwh,
@@ -516,6 +546,7 @@ const config: ExporterConfig = {
   id: requiredEnv('WISUNRB_ID'),
   password: requiredEnv('WISUNRB_PASSWORD'),
   pollIntervalMs: positiveIntEnv('POLL_INTERVAL_MS', 15_000),
+  energyPollIntervalMs: positiveIntEnv('ENERGY_POLL_INTERVAL_MS', 60_000),
   slowPollIntervalMs: positiveIntEnv('SLOW_POLL_INTERVAL_MS', 1_800_000),
   reconnectDelayMs: positiveIntEnv('RECONNECT_DELAY_MS', 5_000),
 };
