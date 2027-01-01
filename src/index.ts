@@ -17,6 +17,7 @@ import {
   type EnergyScale,
   type Snapshot30Min,
 } from './meter.js';
+import { MqttPublisher } from './mqtt.js';
 
 type SerialState = 'connecting' | 'connected' | 'disconnecting' | 'disconnected';
 type ErrorStage = 'connect' | 'poll' | 'disconnect';
@@ -87,6 +88,7 @@ class WisunrbExporter {
   private readonly config: ExporterConfig;
   public readonly registry: prom.Registry;
   private readonly wisunrb: Wisunrb;
+  private readonly mqtt: MqttPublisher | null;
   private connected = false;
   private running = false;
   private lastEnergyPollAt = -Infinity;
@@ -104,8 +106,9 @@ class WisunrbExporter {
 
   private readonly metrics: ReturnType<WisunrbExporter['createMetrics']>;
 
-  constructor(config: ExporterConfig) {
+  constructor(config: ExporterConfig, mqtt: MqttPublisher | null) {
     this.config = config;
+    this.mqtt = mqtt;
     this.registry = new prom.Registry();
 
     this.wisunrb = new Wisunrb({
@@ -387,11 +390,23 @@ class WisunrbExporter {
     this.setLabeledOptionalGauge(this.metrics.instantaneousCurrentAmperes, ['r'], currents.r);
     this.setLabeledOptionalGauge(this.metrics.instantaneousCurrentAmperes, ['t'], currents.t);
 
-    if (!energyDue) return;
+    const readings = { power_w: power, current_r_a: currents.r, current_t_a: currents.t };
+
+    if (!energyDue) {
+      this.mqtt?.publish(readings);
+      return;
+    }
 
     const energy = this.metrics.cumulativeEnergyKwh;
-    this.setLabeledOptionalGauge(energy, ['normal'], parseEnergy(properties, EPC.energyNormal, scale));
-    this.setLabeledOptionalGauge(energy, ['reverse'], parseEnergy(properties, EPC.energyReverse, scale));
+    const energyNormal = parseEnergy(properties, EPC.energyNormal, scale);
+    const energyReverse = parseEnergy(properties, EPC.energyReverse, scale);
+    this.setLabeledOptionalGauge(energy, ['normal'], energyNormal);
+    this.setLabeledOptionalGauge(energy, ['reverse'], energyReverse);
+    this.mqtt?.publish({
+      ...readings,
+      energy_import_kwh: energyNormal,
+      energy_export_kwh: energyReverse,
+    });
     this.apply30MinSnapshot('normal', parseSnapshot30Min(properties, EPC.energy30MinNormal, scale));
     this.apply30MinSnapshot('reverse', parseSnapshot30Min(properties, EPC.energy30MinReverse, scale));
     this.lastEnergyPollAt = startedAt;
@@ -419,6 +434,7 @@ class WisunrbExporter {
   private clearInstantaneousReadings(): void {
     this.metrics.instantaneousPowerWatts.clear();
     this.metrics.instantaneousCurrentAmperes.reset();
+    this.mqtt?.setOffline();
   }
 
   private async pollSlowMetrics(): Promise<void> {
@@ -553,7 +569,21 @@ const config: ExporterConfig = {
 
 const port = positiveIntEnv('PORT', 9467);
 
-const exporter = new WisunrbExporter(config);
+// Optional. An empty MQTT_URL leaves publishing off.
+const mqttUrl = process.env['MQTT_URL'];
+const mqttPublisher = mqttUrl
+  ? new MqttPublisher({
+      url: mqttUrl,
+      username: process.env['MQTT_USERNAME'],
+      password: process.env['MQTT_PASSWORD'],
+      topicPrefix: process.env['MQTT_TOPIC_PREFIX'] || 'b-route',
+      discoveryPrefix: process.env['MQTT_DISCOVERY_PREFIX'] || 'homeassistant',
+      // Reading the device information delays the next reading by up to 20 seconds.
+      expireAfterSeconds: Math.max(60, Math.ceil((config.pollIntervalMs * 4) / 1000)),
+    })
+  : null;
+
+const exporter = new WisunrbExporter(config, mqttPublisher);
 exporter.start();
 
 const server = http.createServer(async (req, res) => {

@@ -18,6 +18,7 @@
     "typescript": "^5.9.3"
   },
   "dependencies": {
+    "mqtt": "5.18.1",
     "node-wisunrb": "^0.1.0",
     "prom-client": "^15.1.3",
     "serialport": "^13.0.0"

@@ -191,6 +191,26 @@ curl http://localhost:9467/healthz
 * `RECONNECT_DELAY_MS`
   Delay before reconnecting after a failure. Default: `5000`.
 
+### MQTT (Home Assistant)
+
+Set `MQTT_URL` to also publish the readings to an MQTT broker. Home Assistant's MQTT integration then adds a device with the instantaneous power, the current of each phase and the cumulative energy by itself. Nothing is published when `MQTT_URL` is empty.
+
+* `MQTT_URL`
+  Broker URL, such as `mqtt://192.0.2.10:1883`. `mqtts://` uses TLS; `mqtt://` sends the password in plain text.
+
+* `MQTT_USERNAME`, `MQTT_PASSWORD`
+  Broker credentials.
+
+* `MQTT_TOPIC_PREFIX`
+  Default: `b-route`. Readings go to `<prefix>/state` as JSON, and `online` / `offline` to `<prefix>/status`.
+
+* `MQTT_DISCOVERY_PREFIX`
+  Discovery prefix of Home Assistant. Default: `homeassistant`.
+
+Publishing is best effort: a broker that is down does not affect the metrics, and readings taken meanwhile are not sent later. The sensors become unavailable when the meter is disconnected, when the exporter stops, or when no reading arrives for 60 seconds (four poll intervals if that is longer).
+
+The entity IDs are `sensor.b_route_power_instantaneous`, `sensor.b_route_current_r`, `sensor.b_route_current_t`, `sensor.b_route_energy_import` and `sensor.b_route_energy_export` (disabled by default).
+
 ## Notes
 
 * The exporter connects to the smart meter at startup.
